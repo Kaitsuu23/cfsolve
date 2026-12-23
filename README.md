@@ -16,7 +16,7 @@ Browser dijalankan dengan **[patchright](https://github.com/Kaliiiiiiiiii-Vinyzu
 
 | Fitur | Keterangan |
 |---|---|
-| Web UI | `http://localhost:8000/` — tab Solve, Fetch, Turnstile, Sesi, Server |
+| Web UI | `http://localhost:3003/` — tab Solve, Fetch, Turnstile, Sesi, Server |
 | `POST /solve` | Bypass WAF Cloudflare, return `cf_clearance` + cookies + UA |
 | `POST /sitekey` | Detect semua kandidat sitekey Turnstile + rekomendasi |
 | `POST /turnstile` | Solve Turnstile (`mode=min` / `mode=max`), return token |
@@ -100,14 +100,14 @@ python -m patchright install chrome
 | `SESSION_TTL_S` | `1500` | TTL default session cache (detik) = 25 menit. Jika cookie `cf_clearance` punya expiry lebih pendek, expiry cookie yang dipakai (dengan buffer 60 detik). |
 | `AI_MODEL` | `gpt-4o-mini` | Model AI reasoner chatai (`gpt-4o-mini` atau `gpt-4o`). |
 | `AI_TIMEOUT` | `30` | Timeout request ke AI reasoner (detik). |
-| `PORT` | `8000` | Port server saat menjalankan `python main.py`. |
+| `PORT` | `3003` | Port server saat menjalankan `python main.py`. |
 
 Contoh PowerShell:
 
 ```powershell
 $env:HEADLESS = "false"
 $env:AI_MODEL = "gpt-4o-mini"
-$env:PORT = "8000"
+$env:PORT = "3003"
 python main.py
 ```
 
@@ -120,21 +120,56 @@ python main.py
 python main.py
 
 # Atau via uvicorn
-uvicorn main:app --host 0.0.0.0 --port 8000
+uvicorn main:app --host 0.0.0.0 --port 3003
 
 # Linux VPS headless
-HEADLESS=true xvfb-run --auto-servernum uvicorn main:app --host 0.0.0.0 --port 8000
+HEADLESS=true xvfb-run --auto-servernum uvicorn main:app --host 0.0.0.0 --port 3003
 ```
 
 Setelah jalan:
 
-- Web UI: `http://localhost:8000/`
-- Swagger / API docs: `http://localhost:8000/docs`
-- Health check: `http://localhost:8000/health`
+- Web UI: `http://localhost:3003/`
+- Swagger / API docs: `http://localhost:3003/docs`
+- Health check: `http://localhost:3003/health`
 
 > Backend Python (`main.py`, `solver.py`, `turnstile_solver.py`, `ai_reasoner.py`, dll)
 > di-load saat startup dengan `reload=False`. Setelah mengubah file Python, **restart server**.
 > Setelah mengubah `static/index.html`, lakukan **Ctrl+F5** di browser.
+
+### Deploy di VPS Linux (PM2)
+
+Project menyediakan `start.sh` (wrapper Python + Xvfb) dan `ecosystem.config.cjs`
+(konfigurasi PM2). Di VPS, `start.sh` menjalankan Chrome mode headed di virtual
+display Xvfb (`HEADLESS=false`) — lebih andal untuk Turnstile interaktif.
+
+```bash
+sudo apt install -y xvfb
+
+chmod +x start.sh
+
+# Jalankan lewat PM2
+pm2 start ecosystem.config.cjs
+pm2 logs bypass-cf
+pm2 save
+
+# Auto-start saat boot
+pm2 startup
+# jalankan perintah sudo yang dicetak PM2
+
+# Setelah edit kode / konfigurasi
+pm2 restart bypass-cf --update-env
+```
+
+Setting ada di bagian `env` pada `ecosystem.config.cjs`: `HEADLESS`,
+`MAX_CONCURRENT`, `PORT`, `AI_MODEL`, `AI_TIMEOUT`, `SESSION_TTL_S`.
+Jika `HEADLESS=true`, `start.sh` langsung menjalankan `python main.py` tanpa Xvfb.
+
+> **Penting:** jalankan hanya **1 instance** (`instances: 1`, `exec_mode: "fork"`).
+> Session cache dan semaphore disimpan di memori proses, jadi mode cluster /
+> multi-worker membuat sesi tidak konsisten.
+
+Alternatif tanpa PM2: pakai `systemd` dengan `ExecStart` menjalankan
+`xvfb-run -a -s "-screen 0 1920x1080x24" /path/ke/bypass-cf/.venv/bin/python main.py`.
 
 ---
 
@@ -503,42 +538,42 @@ Format error:
 
 ```bash
 # /solve — bypass WAF
-curl -s -X POST http://localhost:8000/solve \
+curl -s -X POST http://localhost:3003/solve \
   -H "Content-Type: application/json" \
   -d '{"url": "https://nowsecure.nl"}' | python -m json.tool
 
 # /sitekey — detect semua sitekey + rekomendasi (default AI, fallback heuristic)
-curl -s -X POST http://localhost:8000/sitekey \
+curl -s -X POST http://localhost:3003/sitekey \
   -H "Content-Type: application/json" \
   -d '{"url": "https://www.crunchbase.com/login", "timeout": 30}' | python -m json.tool
 
 # /sitekey — heuristic saja (tanpa AI)
-curl -s -X POST http://localhost:8000/sitekey \
+curl -s -X POST http://localhost:3003/sitekey \
   -H "Content-Type: application/json" \
   -d '{"url": "https://www.crunchbase.com/login", "timeout": 30, "use_ai": false}' | python -m json.tool
 
 # /turnstile — mode min (sitekey diketahui)
-curl -s -X POST http://localhost:8000/turnstile \
+curl -s -X POST http://localhost:3003/turnstile \
   -H "Content-Type: application/json" \
   -d '{"url": "https://example.com", "sitekey": "0x4AAAAAAA...", "mode": "min"}' | python -m json.tool
 
 # /turnstile — mode min dengan action/cdata
-curl -s -X POST http://localhost:8000/turnstile \
+curl -s -X POST http://localhost:3003/turnstile \
   -H "Content-Type: application/json" \
   -d '{"url": "https://example.com", "sitekey": "0x4AAAAAAA...", "mode": "min", "action": "login"}' | python -m json.tool
 
 # /turnstile — mode max (auto-detect sitekey, AI default)
-curl -s -X POST http://localhost:8000/turnstile \
+curl -s -X POST http://localhost:3003/turnstile \
   -H "Content-Type: application/json" \
   -d '{"url": "https://example.com", "mode": "max", "timeout": 90}' | python -m json.tool
 
 # /fetch — auto session (bypass otomatis jika belum ada cache)
-curl -s -X POST http://localhost:8000/fetch \
+curl -s -X POST http://localhost:3003/fetch \
   -H "Content-Type: application/json" \
   -d '{"url": "https://nowsecure.nl/api/endpoint"}' | python -m json.tool
 
 # /fetch — manual cookies
-curl -s -X POST http://localhost:8000/fetch \
+curl -s -X POST http://localhost:3003/fetch \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://nowsecure.nl/api/endpoint",
@@ -554,35 +589,35 @@ curl -s -X POST http://localhost:8000/fetch \
 
 ```powershell
 # /solve
-Invoke-RestMethod -Method POST http://localhost:8000/solve `
+Invoke-RestMethod -Method POST http://localhost:3003/solve `
   -ContentType "application/json" `
   -Body '{"url": "https://nowsecure.nl"}'
 
 # /sitekey (AI default)
-Invoke-RestMethod -Method POST http://localhost:8000/sitekey `
+Invoke-RestMethod -Method POST http://localhost:3003/sitekey `
   -ContentType "application/json" `
   -Body '{"url": "https://www.crunchbase.com/login", "timeout": 30}'
 
 # /turnstile (mode min)
-Invoke-RestMethod -Method POST http://localhost:8000/turnstile `
+Invoke-RestMethod -Method POST http://localhost:3003/turnstile `
   -ContentType "application/json" `
   -Body '{"url": "https://example.com", "sitekey": "0x4AAAAAAA...", "mode": "min"}'
 
 # /turnstile (mode max)
-Invoke-RestMethod -Method POST http://localhost:8000/turnstile `
+Invoke-RestMethod -Method POST http://localhost:3003/turnstile `
   -ContentType "application/json" `
   -Body '{"url": "https://example.com", "mode": "max", "timeout": 90}'
 
 # /fetch (auto session)
-Invoke-RestMethod -Method POST http://localhost:8000/fetch `
+Invoke-RestMethod -Method POST http://localhost:3003/fetch `
   -ContentType "application/json" `
   -Body '{"url": "https://nowsecure.nl/api/endpoint"}'
 
 # /status
-Invoke-RestMethod http://localhost:8000/status
+Invoke-RestMethod http://localhost:3003/status
 
 # /session — invalidate cache untuk domain tertentu
-Invoke-RestMethod -Method DELETE "http://localhost:8000/session?url=https://nowsecure.nl"
+Invoke-RestMethod -Method DELETE "http://localhost:3003/session?url=https://nowsecure.nl"
 ```
 
 > **Catatan:** PowerShell memakai backtick (`` ` ``) untuk line continuation, bukan backslash (`\`).
@@ -594,7 +629,7 @@ import requests
 
 # 1. Bypass WAF
 resp = requests.post(
-    "http://localhost:8000/solve",
+    "http://localhost:3003/solve",
     json={"url": "https://nowsecure.nl", "timeout": 45},
 )
 data = resp.json()
@@ -605,7 +640,7 @@ all_cookies = data["cookies"]
 
 # 2. Fetch endpoint memakai sesi cache
 page = requests.post(
-    "http://localhost:8000/fetch",
+    "http://localhost:3003/fetch",
     json={"url": "https://nowsecure.nl/api/endpoint"},
 )
 print(page.json()["status"], page.json()["body"][:200])
@@ -691,4 +726,4 @@ mode=max:
 - **AI reasoner butuh internet.** Jika ingin offline / tanpa AI, kirim `use_ai: false` atau pilih mode **Heuristik** di UI. Saat AI gagal, response tetap sukses dengan `reason_source: "heuristic_fallback"`.
 - **Token Turnstile sekali pakai & berumur pendek (~300 detik).** Jangan di-cache.
 - **Restart server setelah edit file Python.** Static UI cukup hard refresh (Ctrl+F5).
-- **Port 8000.** Jika ada aplikasi lain yang memakai `localhost:8000` (misalnya client OpenAI-compatible yang memanggil `/v1/models`), request itu akan dapat 404 dari server ini; pindahkan salah satu aplikasi atau set `PORT` ke port lain.
+- **Port 3003.** Jika ada aplikasi lain yang memakai `localhost:3003` (misalnya client OpenAI-compatible yang memanggil `/v1/models`), request itu akan dapat 404 dari server ini; pindahkan salah satu aplikasi atau set `PORT` ke port lain.
