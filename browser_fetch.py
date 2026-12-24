@@ -237,13 +237,27 @@ async def fetch_with_browser(
                 # Navigasi langsung -> response + konten halaman asli.
                 # Kalau kena challenge Cloudflare (403 / cf-mitigated: challenge),
                 # jangan langsung return 403 — tunggu challenge selesai di browser
-                # ini, lalu buka ulang URL dengan cookie yang sudah didapat.
+                # ini. Biasanya browser otomatis redirect ke halaman final; jangan
+                # asal reload URL awal (bisa memicu challenge baru).
                 started = time.time()
+                doc_responses: list[Any] = []
+
+                def _on_doc_response(r) -> None:
+                    try:
+                        if r.request.resource_type == "document":
+                            doc_responses.append(r)
+                    except Exception:
+                        pass
+
+                page.on("response", _on_doc_response)
                 resp = await page.goto(
                     url, wait_until="domcontentloaded", timeout=timeout_ms
                 )
+
                 for attempt in range(2):
-                    if not await _response_is_challenge(page, resp):
+                    if resp is not None and not await _response_is_challenge(page, resp):
+                        break
+                    if resp is None and not await _is_challenge_page(page):
                         break
                     remaining = max(5.0, timeout - (time.time() - started))
                     logger.info(
@@ -252,24 +266,53 @@ async def fetch_with_browser(
                     )
                     cleared = await _wait_challenge_clear(context, page, remaining)
                     if not cleared:
-                        logger.warning("browser fetch: challenge tidak selesai dalam %.0fs", remaining)
+                        logger.warning(
+                            "browser fetch: challenge tidak selesai dalam %.0fs", remaining
+                        )
                         break
-                    logger.info("browser fetch: challenge selesai — buka ulang URL")
+                    logger.info("browser fetch: challenge selesai — menunggu halaman final...")
+                    try:
+                        await page.wait_for_load_state(
+                            "domcontentloaded", timeout=min(8000, timeout_ms)
+                        )
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.8)
+
+                    latest = doc_responses[-1] if doc_responses else None
+                    if latest is not None and not await _response_is_challenge(page, latest):
+                        resp = latest
+                        break
+                    if not await _is_challenge_page(page):
+                        # Halaman sudah bukan challenge (mis. redirect via JS/SPA)
+                        # walau response dokumen terakhir masih challenge.
+                        resp = None
+                        break
+                    logger.info("browser fetch: masih challenge — buka ulang URL")
                     resp = await page.goto(
                         url, wait_until="domcontentloaded", timeout=timeout_ms
                     )
 
-                if resp is None:
-                    raise RuntimeError("browser fetch: tidak ada response dari navigasi")
-                status = int(resp.status)
-                try:
-                    resp_headers = await resp.all_headers()
-                except Exception:
+                if resp is not None:
+                    status = int(resp.status)
+                    try:
+                        resp_headers = await resp.all_headers()
+                    except Exception:
+                        resp_headers = {}
+                    try:
+                        text = await resp.text()
+                    except Exception:
+                        text = await page.content()
+                else:
+                    # Halaman final sudah terbuka via redirect/JS tanpa document
+                    # response baru yang bisa dipakai.
+                    status = 200 if not await _is_challenge_page(page) else 403
                     resp_headers = {}
-                try:
-                    text = await resp.text()
-                except Exception:
-                    text = await page.content()
+                    try:
+                        text = await page.content()
+                    except Exception:
+                        text = ""
+
                 if status in (403, 503):
                     logger.warning(
                         "browser fetch: %s → %d (cf-mitigated=%s, url=%s, title=%r, body=%.120r)",
