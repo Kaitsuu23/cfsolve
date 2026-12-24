@@ -25,10 +25,9 @@ from fastapi.responses import JSONResponse as _JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, HttpUrl, field_validator
 
-from solver import solve, solve_and_fetch
+from solver import solve
 from turnstile_solver import find_sitekeys, solve_turnstile_min, solve_turnstile_max
 from fetch_client import fetch_with_session
-from browser_fetch import fetch_with_browser
 import session_cache
 
 # ---------------------------------------------------------------------------
@@ -39,10 +38,6 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
 )
 logger = logging.getLogger("bypass-cf")
-
-# Origin yang WAF-nya menolak rnet (403) tapi lolos via browser asli.
-# Disimpan di memori proses (cukup 1 worker).
-_BROWSER_FETCH_ORIGINS: set[str] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -456,14 +451,9 @@ async def fetch_endpoint(payload: FetchRequest) -> JSONResponse:
             target,
         )
         logger.info("POST /fetch OK (manual) — status=%d", result["status"])
-        return JSONResponse({
-            "success": True, "from_cache": False, "retried": False,
-            "fetched_with": "rnet", **result,
-        })
+        return JSONResponse({"success": True, "from_cache": False, "retried": False, **result})
 
     # autoSession mode ────────────────────────────────────────────────────────
-
-    target_origin = session_cache._get_origin(target)
 
     async def _get_or_bypass_session(force: bool = False) -> tuple[Any, bool]:
         """Return (session, was_from_cache)."""
@@ -491,6 +481,8 @@ async def fetch_endpoint(payload: FetchRequest) -> JSONResponse:
         )
         return sess, False
 
+    session, from_cache = await _get_or_bypass_session()
+
     async def _do_fetch(sess):
         return await fetch_with_session(
             url=target,
@@ -504,116 +496,26 @@ async def fetch_endpoint(payload: FetchRequest) -> JSONResponse:
             timeout=payload.timeout,
         )
 
-    async def _do_browser_fetch(sess):
-        return await fetch_with_browser(
-            url=target,
-            cookies=sess.cookies,
-            raw_cookies=sess.raw_cookies,
-            headers=sess.headers,
-            user_agent=sess.user_agent,
-            method=payload.method,
-            body=payload.body,
-            proxy=payload.proxy,
-            timeout=payload.timeout,
-        )
-
-    async def _fetch_once(sess, prefer_browser: bool) -> tuple[dict[str, Any], str]:
-        """
-        Coba rnet dulu (cepat). Kalau 403/0, coba browser asli dengan session
-        yang sama sebelum invalidasi. Kalau browser berhasil, origin ditandai
-        supaya request berikutnya langsung lewat browser (tanpa solve ulang).
-        """
-        if prefer_browser:
-            res = await _run_solver(_do_browser_fetch(sess), target)
-            if res["status"] not in (403, 0):
-                return res, "browser"
-            logger.warning(
-                "POST /fetch browser fetch got %d — coba rnet", res["status"]
-            )
-            res_rnet = await _run_solver(_do_fetch(sess), target)
-            if res_rnet["status"] not in (403, 0):
-                _BROWSER_FETCH_ORIGINS.discard(target_origin)
-                return res_rnet, "rnet"
-            return res_rnet, "rnet"
-
-        res = await _run_solver(_do_fetch(sess), target)
-        if res["status"] not in (403, 0):
-            return res, "rnet"
-
-        logger.warning(
-            "POST /fetch got %d via rnet — coba fallback browser dulu", res["status"]
-        )
-        res_b = await _run_solver(_do_browser_fetch(sess), target)
-        if res_b["status"] not in (403, 0):
-            _BROWSER_FETCH_ORIGINS.add(target_origin)
-            logger.info(
-                "POST /fetch fallback browser OK — origin ditandai pakai browser: %s",
-                target_origin,
-            )
-            return res_b, "browser"
-        return res_b, "browser"
-
-    session, from_cache = await _get_or_bypass_session()
-    prefer_browser = target_origin in _BROWSER_FETCH_ORIGINS
-    result, fetched_with = await _fetch_once(session, prefer_browser)
+    result = await _run_solver(_do_fetch(session), target)
     retried = False
 
-    # Masih 403/0 → session expired / tidak valid → invalidate & retry ONCE.
+    # 403 / 0 → session expired or not matching — invalidate and retry ONCE.
     # Do NOT retry on other 4xx/5xx; those are application-level errors.
     if result["status"] in (403, 0):
-        logger.warning(
-            "POST /fetch masih %d — invalidating session and retrying once",
-            result["status"],
-        )
+        logger.warning("POST /fetch got %d — invalidating session and retrying once", result["status"])
         session_cache.invalidate(target)
         session, _ = await _get_or_bypass_session(force=True)
-        result, fetched_with = await _fetch_once(
-            session, target_origin in _BROWSER_FETCH_ORIGINS
-        )
-        retried = True
-
-    # Masih 403 setelah retry → CF Managed Challenge (cookie terikat ke sesi browser)
-    # Gunakan solve_and_fetch: bypass + fetch dalam SATU browser session
-    if result["status"] in (403, 0):
-        logger.warning(
-            "POST /fetch masih %d setelah retry — fallback ke solve_and_fetch",
-            result["status"],
-        )
-        sf = await _run_solver(
-            solve_and_fetch(
-                url=target,
-                proxy=payload.proxy,
-                timeout=payload.timeout,
-                method=payload.method,
-                body=payload.body,
-            ),
-            target,
-        )
-        # Update session cache dengan cookie segar
-        session_cache.set_session(target, {
-            "cookies": sf["cookies"],
-            "raw_cookies": sf.get("raw_cookies", []),
-            "headers": sf.get("headers", {}),
-            "user_agent": sf["user_agent"],
-        })
-        result = {
-            "status":  sf["fetch_status"],
-            "body":    sf["fetch_body"],
-            "headers": sf["fetch_headers"],
-            "url":     sf["fetch_url"],
-        }
-        fetched_with = "solve_and_fetch"
+        result = await _run_solver(_do_fetch(session), target)
         retried = True
 
     logger.info(
-        "POST /fetch OK (auto) — status=%d, from_cache=%s, retried=%s, via=%s",
-        result["status"], from_cache, retried, fetched_with,
+        "POST /fetch OK (auto) — status=%d, from_cache=%s, retried=%s",
+        result["status"], from_cache, retried,
     )
     return JSONResponse({
         "success": True,
         "from_cache": from_cache,
         "retried": retried,
-        "fetched_with": fetched_with,
         "session_id": session.session_id if session else None,
         **result,
     })
