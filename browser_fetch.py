@@ -9,10 +9,12 @@ pasti konsisten dengan saat clearance diterbitkan.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -73,6 +75,70 @@ _SKIP_HEADERS = frozenset({
     "upgrade-insecure-requests", "priority", "referer", "origin",
     "cookie", "host", "connection", "content-length", "transfer-encoding",
 })
+
+
+async def _is_challenge_page(page) -> bool:
+    try:
+        title = (await page.title()).lower()
+    except Exception:
+        title = ""
+    url = page.url or ""
+    return (
+        "just a moment" in title
+        or "attention required" in title
+        or "checking your browser" in title
+        or "__cf_chl" in url
+        or "/cdn-cgi/challenge-platform/" in url
+    )
+
+
+async def _response_is_challenge(page, resp) -> bool:
+    if resp is None:
+        return True
+    try:
+        hdrs = await resp.all_headers()
+        if str(hdrs.get("cf-mitigated", "")).lower() == "challenge":
+            return True
+    except Exception:
+        pass
+    return await _is_challenge_page(page)
+
+
+async def _wait_challenge_clear(context, page, timeout_s: float) -> bool:
+    """Tunggu challenge Cloudflare selesai (termasuk klik checkbox Turnstile)."""
+    deadline = time.time() + max(5.0, timeout_s)
+    last_click = 0.0
+    while time.time() < deadline:
+        if not await _is_challenge_page(page):
+            try:
+                cookies = await context.cookies()
+                if any(c.get("name") == "cf_clearance" for c in cookies):
+                    await asyncio.sleep(0.8)
+                    return True
+            except Exception:
+                pass
+        now = time.time()
+        if now - last_click >= 2.0:
+            last_click = now
+            try:
+                for frame in page.frames:
+                    if "challenges.cloudflare.com" not in frame.url:
+                        continue
+                    cb = frame.locator("input[type='checkbox']")
+                    if await cb.count() == 0:
+                        break
+                    try:
+                        if await cb.is_checked(timeout=300):
+                            break
+                    except Exception:
+                        pass
+                    if await cb.is_visible(timeout=300):
+                        await cb.click(timeout=1500)
+                        break
+            except Exception:
+                pass
+        await asyncio.sleep(0.4)
+    return False
 
 
 def _to_context_cookie(c: dict[str, Any]) -> dict[str, Any] | None:
@@ -168,10 +234,31 @@ async def fetch_with_browser(
             timeout_ms = max(5000, int(timeout * 1000))
 
             if method_upper == "GET" and request_body is None:
-                # Navigasi langsung -> response + konten halaman asli
+                # Navigasi langsung -> response + konten halaman asli.
+                # Kalau kena challenge Cloudflare (403 / cf-mitigated: challenge),
+                # jangan langsung return 403 — tunggu challenge selesai di browser
+                # ini, lalu buka ulang URL dengan cookie yang sudah didapat.
+                started = time.time()
                 resp = await page.goto(
                     url, wait_until="domcontentloaded", timeout=timeout_ms
                 )
+                for attempt in range(2):
+                    if not await _response_is_challenge(page, resp):
+                        break
+                    remaining = max(5.0, timeout - (time.time() - started))
+                    logger.info(
+                        "browser fetch: challenge terdeteksi (attempt %d) — menunggu selesai...",
+                        attempt + 1,
+                    )
+                    cleared = await _wait_challenge_clear(context, page, remaining)
+                    if not cleared:
+                        logger.warning("browser fetch: challenge tidak selesai dalam %.0fs", remaining)
+                        break
+                    logger.info("browser fetch: challenge selesai — buka ulang URL")
+                    resp = await page.goto(
+                        url, wait_until="domcontentloaded", timeout=timeout_ms
+                    )
+
                 if resp is None:
                     raise RuntimeError("browser fetch: tidak ada response dari navigasi")
                 status = int(resp.status)
@@ -183,6 +270,12 @@ async def fetch_with_browser(
                     text = await resp.text()
                 except Exception:
                     text = await page.content()
+                if status in (403, 503):
+                    logger.warning(
+                        "browser fetch: %s → %d (cf-mitigated=%s, url=%s, title=%r, body=%.120r)",
+                        url, status, resp_headers.get("cf-mitigated", "-"),
+                        page.url, (await page.title())[:80], text[:120],
+                    )
                 logger.info("browser fetch: %s → %d", url, status)
                 return {
                     "status": status,

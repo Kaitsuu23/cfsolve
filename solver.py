@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -269,6 +270,36 @@ async def solve(
 
                     result = await _wait_for_cf_clearance(context, page, timeout)
                     result["headers"] = captured_headers
+
+                    # Beri kesempatan challenge benar-benar selesai dan cookie
+                    # tambahan (mis. cf_chl_rc_ni) tersimpan sebelum context ditutup.
+                    try:
+                        settle_deadline = time.time() + 4.0
+                        while time.time() < settle_deadline:
+                            title = (await page.title()).lower()
+                            if not any(
+                                k in title
+                                for k in (
+                                    "just a moment",
+                                    "attention required",
+                                    "checking your browser",
+                                )
+                            ):
+                                break
+                            await asyncio.sleep(0.4)
+                        await asyncio.sleep(0.6)
+                        fresh = await context.cookies()
+                        if fresh:
+                            cf_val = next(
+                                (c["value"] for c in fresh if c["name"] == "cf_clearance"),
+                                None,
+                            )
+                            if cf_val:
+                                result["cf_clearance"] = cf_val
+                            result["cookies"] = {c["name"]: c["value"] for c in fresh}
+                            result["raw_cookies"] = fresh
+                    except Exception:
+                        pass
                     return result
                 finally:
                     await context.close()
