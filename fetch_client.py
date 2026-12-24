@@ -180,6 +180,12 @@ async def fetch_with_session(
         ", ".join(cookie_names) if cookie_names else "none",
         request_headers.get("user-agent", "(rnet default)"),
     )
+    logger.info(
+        "rnet fetch hints: sec-ch-ua=%s | platform=%s | raw_cookies=%d | captured_headers=%d",
+        request_headers.get("sec-ch-ua", "-"),
+        request_headers.get("sec-ch-ua-platform", "-"),
+        len(raw_cookies), len(input_headers),
+    )
 
     # Bangun Client — ringan, tidak spawn proses/browser apapun
     client_kwargs: dict[str, Any] = {

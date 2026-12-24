@@ -434,6 +434,7 @@ Kirim HTTP request dengan **TLS/JA3/JA4/HTTP2 fingerprint Chrome** memakai `rnet
 - Jika response `403` (atau status `0`), cache di-invalidate, bypass ulang, lalu retry **sekali**.
 - `cookies`, `headers`, `user_agent` dari body diabaikan; nilai sesi yang dipakai.
 - `/solve` menyimpan header browser asli (`User-Agent`, `sec-ch-ua*`, `Accept`, `Sec-Fetch-*`) dan raw cookies (domain/path) ke session cache; `/fetch` memakainya ulang lewat `rnet` supaya client hints dan cookie tetap konsisten dengan saat `cf_clearance` diterbitkan (mencegah 403 karena mismatch `sec-ch-ua`/platform atau cookie duplikat).
+- Jika `rnet` tetap mendapat `403`/`0` (mis. WAF VPS menolak TLS fingerprint `rnet`), `/fetch` otomatis fallback memakai Chrome asli via patchright (`browser_fetch.py`) dengan cookie sesi yang sama. Origin tersebut lalu ditandai agar request berikutnya langsung lewat browser. Field `fetched_with` di response bernilai `"rnet"` atau `"browser"`.
 
 **auto_session=false**
 - Langsung memakai `cookies`, `headers`, dan `user_agent` dari body.
@@ -446,6 +447,7 @@ Kirim HTTP request dengan **TLS/JA3/JA4/HTTP2 fingerprint Chrome** memakai `rnet
   "success": true,
   "from_cache": true,
   "retried": false,
+  "fetched_with": "rnet",
   "session_id": "a1b2c3d4",
   "status": 200,
   "body": "<!DOCTYPE html>...",
@@ -675,6 +677,7 @@ main.py (FastAPI + static UI di /)
  │    └─ solve_turnstile_max() buka halaman asli, bypass WAF, pilih sitekey, solve
  │         └─ ai_reasoner.py   chatai gpt-4o-mini (default aktif, fallback heuristic)
  ├─ fetch_client.py       rnet → HTTP request dengan TLS fingerprint Chrome
+ ├─ browser_fetch.py      fallback /fetch via Chrome asli (patchright) jika rnet 403
  ├─ session_cache.py      in-memory cache per origin, TTL dari cf_clearance / SESSION_TTL_S
  └─ static/index.html     Web UI (hash routing, realtime countdown sesi)
 ```
