@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse as _JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, HttpUrl, field_validator
 
-from solver import solve
+from solver import solve, solve_and_fetch
 from turnstile_solver import find_sitekeys, solve_turnstile_min, solve_turnstile_max
 from fetch_client import fetch_with_session
 from browser_fetch import fetch_with_browser
@@ -570,6 +570,39 @@ async def fetch_endpoint(payload: FetchRequest) -> JSONResponse:
         result, fetched_with = await _fetch_once(
             session, target_origin in _BROWSER_FETCH_ORIGINS
         )
+        retried = True
+
+    # Masih 403 setelah retry → CF Managed Challenge (cookie terikat ke sesi browser)
+    # Gunakan solve_and_fetch: bypass + fetch dalam SATU browser session
+    if result["status"] in (403, 0):
+        logger.warning(
+            "POST /fetch masih %d setelah retry — fallback ke solve_and_fetch",
+            result["status"],
+        )
+        sf = await _run_solver(
+            solve_and_fetch(
+                url=target,
+                proxy=payload.proxy,
+                timeout=payload.timeout,
+                method=payload.method,
+                body=payload.body,
+            ),
+            target,
+        )
+        # Update session cache dengan cookie segar
+        session_cache.set_session(target, {
+            "cookies": sf["cookies"],
+            "raw_cookies": sf.get("raw_cookies", []),
+            "headers": sf.get("headers", {}),
+            "user_agent": sf["user_agent"],
+        })
+        result = {
+            "status":  sf["fetch_status"],
+            "body":    sf["fetch_body"],
+            "headers": sf["fetch_headers"],
+            "url":     sf["fetch_url"],
+        }
+        fetched_with = "solve_and_fetch"
         retried = True
 
     logger.info(
