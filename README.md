@@ -433,6 +433,7 @@ Kirim HTTP request dengan **TLS/JA3/JA4/HTTP2 fingerprint Chrome** memakai `rnet
 - Jika belum ada, otomatis menjalankan bypass browser (`/solve`) dulu.
 - Jika response `403` (atau status `0`), cache di-invalidate, bypass ulang, lalu retry **sekali**.
 - `cookies`, `headers`, `user_agent` dari body diabaikan; nilai sesi yang dipakai.
+- `/solve` menyimpan header browser asli (`User-Agent`, `sec-ch-ua*`, `Accept`, `Sec-Fetch-*`) dan raw cookies (domain/path) ke session cache; `/fetch` memakainya ulang lewat `rnet` supaya client hints dan cookie tetap konsisten dengan saat `cf_clearance` diterbitkan (mencegah 403 karena mismatch `sec-ch-ua`/platform atau cookie duplikat).
 
 **auto_session=false**
 - Langsung memakai `cookies`, `headers`, dan `user_agent` dari body.

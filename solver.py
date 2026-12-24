@@ -232,6 +232,32 @@ async def solve(
                     page: Page = await context.new_page()
                     await page.route("**/*", _route_handler)
 
+                    # Capture real browser request headers (User-Agent,
+                    # sec-ch-ua*, Accept, Sec-Fetch-*, dll) dari document request
+                    # pertama. Header ini dipakai lagi oleh /fetch (rnet) supaya
+                    # client hints tidak mismatch dengan UA yang dipakai saat
+                    # cf_clearance diterbitkan.
+                    captured_headers: dict[str, str] = {}
+
+                    def _on_request(req: Request) -> None:
+                        try:
+                            if req.resource_type != "document":
+                                return
+                            hdrs = {
+                                str(k).lower(): str(v)
+                                for k, v in (req.headers or {}).items()
+                            }
+                            if not hdrs:
+                                return
+                            # Simpan yang sudah punya client hints; kalau belum,
+                            # tetap simpan header awal sebagai fallback.
+                            if not captured_headers or "sec-ch-ua" in hdrs:
+                                captured_headers.update(hdrs)
+                        except Exception:
+                            pass
+
+                    page.on("request", _on_request)
+
                     # "commit" returns as soon as the first HTTP response byte
                     # arrives — before CF challenge redirects can fire and
                     # destroy the JS execution context.
@@ -242,6 +268,7 @@ async def solve(
                     )
 
                     result = await _wait_for_cf_clearance(context, page, timeout)
+                    result["headers"] = captured_headers
                     return result
                 finally:
                     await context.close()

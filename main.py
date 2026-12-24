@@ -253,7 +253,7 @@ async def solve_endpoint(payload: SolveRequest) -> JSONResponse:
     session_cache.set_session(target, {
         "cookies": result["cookies"],
         "raw_cookies": result.get("raw_cookies", []),
-        "headers": {},
+        "headers": result.get("headers", {}),
         "user_agent": result["user_agent"],
         "solve_time_ms": result.get("solve_time_ms", 0),
     })
@@ -470,7 +470,7 @@ async def fetch_endpoint(payload: FetchRequest) -> JSONResponse:
         sess = session_cache.set_session(target, {
             "cookies": raw["cookies"],
             "raw_cookies": raw.get("raw_cookies", []),
-            "headers": {},
+            "headers": raw.get("headers", {}),
             "user_agent": raw["user_agent"],
             "solve_time_ms": raw.get("solve_time_ms", 0),
         })
@@ -487,6 +487,7 @@ async def fetch_endpoint(payload: FetchRequest) -> JSONResponse:
         return await fetch_with_session(
             url=target,
             cookies=sess.cookies,
+            raw_cookies=sess.raw_cookies,
             headers=sess.headers,
             user_agent=sess.user_agent,
             method=payload.method,
